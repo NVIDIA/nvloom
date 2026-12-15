@@ -131,8 +131,11 @@ static bool multicastEndpointCliqueShared() { return !NvLoom::isCliqueSplit(CU_C
 #else
 static bool unicastPointerCliqueShared() { return true; }
 static bool multicastPointerCliqueShared() { return true; }
+// Logical endpoints, and the CFT filters relying on them, only exist from CUDA 13.3
+#if CUDA_VERSION >= 13030
 static bool unicastEndpointCliqueShared() { return true; }
 static bool multicastEndpointCliqueShared() { return true; }
+#endif
 #endif
 
 bool LocalizedMultinodeMemoryAllocationUnicast::filter() {
@@ -441,29 +444,27 @@ void UnicastLogicalEndpoint::freeRange(size_t offset, size_t size) {
 #endif
 
 UnicastLogicalEndpointPool::UnicastLogicalEndpointPool(int MPIrank) {
-    auto it = pool.find(MPIrank);
-    if (it != pool.end()) {
-        // the entry is stale if the endpoint got destroyed since it was inserted
-        endpoint = it->second.lock();
-    }
-
-    if (endpoint == nullptr) {
+    auto it = endpoints.find(MPIrank);
+    if (it != endpoints.end()) {
+        endpoint = it->second;
+    } else {
         endpoint = std::make_shared<UnicastLogicalEndpoint>(MPIrank);
-        pool[MPIrank] = endpoint;
-    }
-
-    if (retainEndpoints) {
-        retainedEndpoints[MPIrank] = endpoint;
+        endpoints[MPIrank] = endpoint;
     }
 }
 
-void UnicastLogicalEndpointPool::setRetainEndpoints(bool _retainEndpoints) {
-    retainEndpoints = _retainEndpoints;
-}
+void UnicastLogicalEndpointPool::destroyAll() {
+    // Every process creates the same endpoints, so either all of them or none get here with an
+    // empty pool and skip the barrier
+    if (endpoints.empty()) {
+        return;
+    }
 
-void UnicastLogicalEndpointPool::clear() {
+    // Make sure that everyone is done using the endpoints before their owners destroy them
+    MPI_Barrier(MPI_COMM_WORLD);
+
     // endpoints which are still used by an allocation outlive this call
-    retainedEndpoints.clear();
+    endpoints.clear();
 }
 
 MultinodeMemoryAllocationUnicastCFT::MultinodeMemoryAllocationUnicastCFT(size_t _allocationSize, int _MPIrank) : endpointPool(_MPIrank) {
@@ -619,11 +620,6 @@ std::unique_ptr<MultinodeMemoryAllocationMulticastCFTRef> MultinodeMemoryAllocat
         (char *) unicastMappingPtr + (size_t) chunkIndex * chunkSize,
         chunkSize, _MPIrank);
 }
-
-bool MultinodeMemoryAllocationMulticastCFTRef::filter() {
-    return MultinodeMemoryAllocationMulticastCFT::filter();
-}
-
 
 void MultinodeMemoryAllocationMulticast::createMulticastGroup() {
     handleType = CU_MEM_HANDLE_TYPE_FABRIC;
@@ -957,6 +953,4 @@ void clearAllocationPools() {
     AllocationPool<MultinodeMemoryAllocationUnicastCFT>::clear();
     MulticastPool<MultinodeMemoryAllocationMulticast, MultinodeMemoryAllocationMulticastRef>::clear();
     MulticastPool<MultinodeMemoryAllocationMulticastCFT, MultinodeMemoryAllocationMulticastCFTRef>::clear();
-    // has to come last: the allocations cleared above hold references to the endpoints
-    UnicastLogicalEndpointPool::clear();
 }

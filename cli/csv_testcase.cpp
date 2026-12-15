@@ -20,6 +20,7 @@
 #include "util.h"
 
 #include <algorithm>
+#include <climits>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -116,9 +117,16 @@ std::string csv_pattern<unicastAllocator, egmAllocator, multicastAllocator, cftA
 template <typename unicastAllocator, typename egmAllocator, typename multicastAllocator, typename cftAllocator, typename cftMulticastAllocator, typename localizedAllocator>
 int csv_pattern<unicastAllocator, egmAllocator, multicastAllocator, cftAllocator, cftMulticastAllocator, localizedAllocator>::getInt(std::string str, std::string field) {
     try {
-        return std::stoi(str);
+        size_t parsedChars;
+        int value = std::stoi(str, &parsedChars);
+        if (parsedChars != str.size()) {
+            throw std::invalid_argument(str);
+        }
+        return value;
     } catch (const std::invalid_argument& e) {
         throw std::runtime_error("Invalid " + field + ": " + str);
+    } catch (const std::out_of_range& e) {
+        throw std::runtime_error("Out of range " + field + ": " + str);
     }
 }
 
@@ -151,7 +159,8 @@ std::pair<int, CopyDescription> csv_pattern<unicastAllocator, egmAllocator, mult
 
     CopyType type;
     if (bandwidthLatencyStr == "latency") {
-        type = COPY_TYPE_LATENCY;
+        // Latency through cft memory is measured with CFT reads
+        type = (memSrcStr == "cft") ? COPY_TYPE_CFT_LATENCY : COPY_TYPE_LATENCY;
     } else if (bandwidthLatencyStr == "bandwidth") {
         type = getCopyType(ceSmMulticastStr);
     } else {
@@ -170,11 +179,15 @@ std::pair<int, CopyDescription> csv_pattern<unicastAllocator, egmAllocator, mult
     }
 
     CopyDirection direction;
-    if (type == COPY_TYPE_LATENCY) {
+    if (isLatencyCopyType(type)) {
         // ignoring direction for latency testcase
         direction = COPY_DIRECTION_WRITE;
     } else {
         direction = getCopyDirection(writeReadStr);
+    }
+
+    if (type == COPY_TYPE_CFT_LATENCY && gpuSrc == gpuDst) {
+        throw std::runtime_error("CFT latency is not supported for a GPU's own memory");
     }
 
     if (type == COPY_TYPE_CFT_READ || type == COPY_TYPE_CFT_WRITE) {
@@ -229,7 +242,7 @@ std::pair<int, CopyDescription> csv_pattern<unicastAllocator, egmAllocator, mult
     if (bufferszStr == "default") {
         buffersz = 1024 * 1024 * NvLoom::getDefaultBufferSizeInMiB(); // default is in MiB
     } else if (bufferszStr == "ignored") {
-        if (type != COPY_TYPE_LATENCY) {
+        if (!isLatencyCopyType(type)) {
             throw std::runtime_error("Buffer size cannot be ignored for bandwidth benchmark");
         }
         buffersz = 0;
@@ -237,31 +250,29 @@ std::pair<int, CopyDescription> csv_pattern<unicastAllocator, egmAllocator, mult
         if (bufferszStr.empty()) {
             throw std::runtime_error("Buffer size field must be populated in CSV row");
         }
-        if (std::isdigit(bufferszStr.back())) {
-            buffersz = getSizeT(bufferszStr, "buffer size");
-        } else {
-            buffersz = getSizeT(bufferszStr.substr(0, bufferszStr.size() - 1), "buffer size");
-
-            if (bufferszStr.back() == 'k') {
-                buffersz *= 1024;
-            } else if (bufferszStr.back() == 'm') {
-                buffersz *= 1024 * 1024;
-            } else if (bufferszStr.back() == 'g') {
-                buffersz *= 1024 * 1024 * 1024;
-            } else {
-                throw std::runtime_error("Invalid buffer size: " + bufferszStr);
-            }
+        buffersz = getBufferSizeInBytes(bufferszStr);
+        // nvloom fills, verifies and copies buffers in 16B units, so every copy size must be a multiple
+        // of 16B. CE copies move any such size through cuMemcpyAsync. The copy kernels keep the same
+        // 128B requirement as --bufferSize.
+        bool kernelCopy = type != COPY_TYPE_CE && type != COPY_TYPE_LOCALIZED_CE;
+        size_t sizeGranularity = kernelCopy ? 128 : 16;
+        if (buffersz < 1 || buffersz % sizeGranularity != 0) {
+            throw std::runtime_error("Buffer size must be a positive integer and divisible by " + std::to_string(sizeGranularity) + " bytes: " + bufferszStr);
         }
     }
 
     if (iterationCountStr == "default") {
-        if (type == COPY_TYPE_LATENCY) {
+        if (isLatencyCopyType(type)) {
             iterationCount = NvLoom::getDefaultLatencyIterationCount();
         } else {
             iterationCount = NvLoom::getDefaultIterationCount();
         }
     } else {
         iterationCount = getSizeT(iterationCountStr, "iteration count");
+        // Copy stores the iteration count as an int
+        if (iterationCount < 1 || iterationCount > INT_MAX) {
+            throw std::runtime_error("Iteration count must be between 1 and " + std::to_string(INT_MAX) + ": " + iterationCountStr);
+        }
     }
 
     validateGpuId(gpuSrc);
@@ -306,7 +317,7 @@ std::string csv_pattern<unicastAllocator, egmAllocator, multicastAllocator, cftA
 
     for (const auto& [step, stepResults] : copyDescriptionMap) {
         for (int i = 0; i < stepResults.size(); i++) {
-            bool isLatency = stepResults[i].type == COPY_TYPE_LATENCY;
+            bool isLatency = isLatencyCopyType(stepResults[i].type);
 
             ss << step << ", ";
             ss << (isLatency ? "latency" : "bandwidth") << ", ";

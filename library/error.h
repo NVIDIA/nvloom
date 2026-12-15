@@ -36,7 +36,7 @@
     }  \
 } while(0)
 
-static std::vector<std::string> getCudaLogs() {
+inline std::vector<std::string> getCudaLogs() {
     std::vector<std::string> messages;
     size_t messageSize = 25601;
     std::string messagesRaw;

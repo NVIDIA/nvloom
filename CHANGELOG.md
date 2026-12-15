@@ -1,5 +1,23 @@
 # Changelog
 
+## [2.3.0] - 2026-12-15
+
+### Added
+- CFT latency benchmarks
+- Stress tests targeting multi-rack systems
+
+### Changed
+- Copy kernels have been optimized, leading to increased performance of certain testcases
+- Memset and memcheck kernels have been optimized, leading to faster benchmark execution
+- Logical Endpoints are now persisted throughout program execution
+- Strengthening parsing validation of command line and CSV arguments
+- Minor performance improvements targeting faster benchmark execution
+- CE copy sizes must now be a multiple of 16 bytes (previously 4)
+
+### Fixed
+- "--blockCount" argument now also applies to CFT copies
+- Typos in multicast reductions documentation have been fixed
+
 ## [2.2.0] - 2026-10-19
 
 ### Added

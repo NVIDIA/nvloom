@@ -37,6 +37,8 @@ Copy::Copy(std::shared_ptr<MemoryAllocation> _dst, std::shared_ptr<MemoryAllocat
     copyType(_copyType),
     iterations(_iterations) {
 
+    ASSERT(src->allocationSize % 16 == 0);
+
     if (copyDirection == COPY_DIRECTION_READ) {
         executingMPIrank = dst->MPIrank;
     } else {
@@ -103,6 +105,10 @@ Benchmark::Benchmark(std::vector<Copy> _copies) : copies(_copies) {
 #endif
         } else {
             nonCeCopies++;
+        }
+        // Query SM IDs before spin kernels block the streams, as the query synchronizes the context
+        if (isLatencyCopyType(copy.copyType)) {
+            NvLoom::getLocalSMIds();
         }
     }
     if (ceCopies > 1) {
@@ -174,6 +180,20 @@ void Benchmark::fillBuffers() {
     }
 }
 
+// Runs iterations hops of the latency copy's pointer chase on the SM with the given ID, continuing
+// from where the first previousIterations hops left off
+static void launchPointerChase(Copy& copy, unsigned long long iterations, size_t previousIterations, int smId, CUstream hStream) {
+    if (copy.copyType == COPY_TYPE_CFT_LATENCY) {
+#if CUDA_VERSION >= 13030
+        pointerChaseCFT(copy.src->getEndpointId(), copy.src->getEndpointOffset(), iterations, previousIterations, smId, hStream);
+#else
+        ASSERT(0);
+#endif
+    } else {
+        pointerChase((CUdeviceptr) copy.src->ptr, copy.src->allocationSize, iterations, previousIterations, smId, hStream);
+    }
+}
+
 void Benchmark::doMemcpyWarmup(Copy& copy, CUstream hStream) {
     if (copy.copyType == COPY_TYPE_CE || copy.copyType == COPY_TYPE_LOCALIZED_CE) {
         for (int iter = 0; iter < WARMUP_ITERATIONS; iter++) {
@@ -187,8 +207,8 @@ void Benchmark::doMemcpyWarmup(Copy& copy, CUstream hStream) {
         copyKernelMulticastLdReduce((CUdeviceptr) copy.dst->ptr, (CUdeviceptr) copy.src->ptr, copy.src->allocationSize, hStream, WARMUP_ITERATIONS);
     } else if (copy.copyType == COPY_TYPE_MULTICAST_RED_ALL || copy.copyType == COPY_TYPE_MULTICAST_RED_SINGLE) {
         copyKernelMulticastRed((CUdeviceptr) copy.dst->ptr, (CUdeviceptr) copy.src->ptr, copy.src->allocationSize, hStream, WARMUP_ITERATIONS);
-    } else if (copy.copyType == COPY_TYPE_LATENCY) {
-        pointerChase((CUdeviceptr) copy.src->ptr, copy.src->allocationSize, WARMUP_LATENCY_ITERATIONS, 0, 0, hStream);
+    } else if (isLatencyCopyType(copy.copyType)) {
+        launchPointerChase(copy, WARMUP_LATENCY_ITERATIONS, 0, 0, hStream);
     } else if (copy.copyType == COPY_TYPE_TMA) {
         copyKernelTma((CUdeviceptr) copy.dst->ptr, (CUdeviceptr) copy.src->ptr, copy.src->allocationSize, hStream, WARMUP_ITERATIONS);
     } else if (copy.copyType == COPY_TYPE_TMA_MULTICAST_WRITE) {
@@ -227,12 +247,12 @@ unsigned long long Benchmark::doMemcpyInSpinKernel(Copy& copy, CUstream hStream,
         copyKernelMulticastLdReduce((CUdeviceptr) copy.dst->ptr, (CUdeviceptr) copy.src->ptr, copy.src->allocationSize, hStream, loopCount);
     } else if (copy.copyType == COPY_TYPE_MULTICAST_RED_ALL || copy.copyType == COPY_TYPE_MULTICAST_RED_SINGLE) {
         copyKernelMulticastRed((CUdeviceptr) copy.dst->ptr, (CUdeviceptr) copy.src->ptr, copy.src->allocationSize, hStream, loopCount);
-    } else if (copy.copyType == COPY_TYPE_LATENCY) {
+    } else if (isLatencyCopyType(copy.copyType)) {
         auto smIds = NvLoom::getLocalSMIds();
         unsigned long long iterationsSoFar = WARMUP_LATENCY_ITERATIONS;
         for (int j = 0; j < smIds.size(); j++) {
             unsigned long long iterations = loopCount/smIds.size() + (j < loopCount % smIds.size() ? 1 : 0);
-            pointerChase((CUdeviceptr) copy.src->ptr, copy.src->allocationSize, iterations, iterationsSoFar, smIds[j], hStream);
+            launchPointerChase(copy, iterations, iterationsSoFar, smIds[j], hStream);
             iterationsSoFar += iterations;
         }
         ASSERT(iterationsSoFar == loopCount + WARMUP_LATENCY_ITERATIONS);
@@ -273,7 +293,7 @@ std::vector<double> Benchmark::calculateBandwidths() {
     for (int i = 0; i < filteredCopies.size(); i++) {
         float elapsedMs;
         CU_ASSERT(cuEventElapsedTime(&elapsedMs, filteredStartEvents[i], filteredEndEvents[i]));
-        if (filteredCopies[i].copyType == COPY_TYPE_LATENCY) {
+        if (isLatencyCopyType(filteredCopies[i].copyType)) {
             filteredBandwidths[i] = (double) elapsedMs * (double) 1e6 / (double)filteredCopies[i].iterations;
         } else {
             filteredBandwidths[i] = (double)filteredCopies[i].src->allocationSize * filteredCopies[i].iterations / (1000.0 * 1000.0 * elapsedMs);
@@ -345,7 +365,6 @@ void Benchmark::scheduleWorkPostBlock() {
         for (int i = 0; i < filteredCopies.size(); i++) {
             Copy &copy = filteredCopies[i];
             if (filteredExecutedIterations[i] < copy.iterations) {
-                bool isLastIter = (filteredExecutedIterations[i] + 1 == copy.iterations);
                 doMemcpyBeyondSpinKernel(copy, filteredStreams[i]);
                 filteredExecutedIterations[i]++;
                 pendingWork = true;
@@ -364,7 +383,7 @@ void Benchmark::scheduleWorkPostBlock() {
 static bool isLoadSustainmentSupported(Copy& copy) {
     return copy.copyType != COPY_TYPE_MULTICAST_RED_SINGLE && copy.copyType != COPY_TYPE_MULTICAST_RED_ALL &&
         copy.copyType != COPY_TYPE_TMA_MULTICAST_RED_SINGLE && copy.copyType != COPY_TYPE_TMA_MULTICAST_RED_ALL &&
-        copy.copyType != COPY_TYPE_MULTICAST_LD_REDUCE && copy.copyType != COPY_TYPE_LATENCY &&
+        copy.copyType != COPY_TYPE_MULTICAST_LD_REDUCE && !isLatencyCopyType(copy.copyType) &&
         copy.copyType != COPY_TYPE_CFT_MULTICAST_RED_SINGLE && copy.copyType != COPY_TYPE_CFT_MULTICAST_RED_ALL &&
         copy.copyType != COPY_TYPE_CFT_MULTICAST_PULLRED;
 }
@@ -474,6 +493,7 @@ std::vector<double> NvLoom::doBenchmarkCore(std::vector<Copy> copies) {
     CU_ASSERT(cuCtxSynchronize());
     MPI_Barrier(MPI_COMM_WORLD);
 
+    // Warmup also lazily loads the copy kernels, loading one while the spin kernel runs could deadlock
     benchmarkState.doWarmupCopies();
 
     if (spinKernelsEnabled) {
@@ -548,8 +568,9 @@ std::vector<double> NvLoom::doBenchmark(std::vector<Copy> copies) {
         }
     }
     return results;
-#endif
+#else
     return doBenchmarkCore(copies);
+#endif
 }
 
 bool NvLoom::executingCopies() {
@@ -727,7 +748,7 @@ static void exchangeCliqueIds() {
 
 #endif
 
-static int checkCliques() {
+static void checkCliques() {
     nvmlGpuFabricInfoV_t fabricInfo = getGpuFabricInfo(NvLoom::getLocalDevice());
 
     // allowing running without MNNVL for development purposes
@@ -774,8 +795,6 @@ static int checkCliques() {
         }
     }
 #endif
-
-    return 0;
 }
 
 static void checkSystemConsistency() {
@@ -857,11 +876,13 @@ void NvLoom::initialize(int _localDevice, std::map<std::string, std::vector<int>
     CU_ASSERT(cuDeviceGetAttribute(&localCpuNumaNode, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, localCuDevice));
     CU_ASSERT(cuDeviceGetAttribute(&localMultiprocessorCount, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, localCuDevice));
     CU_ASSERT(cuDeviceGetAttribute(&localClockRate, CU_DEVICE_ATTRIBUTE_CLOCK_RATE, localCuDevice));
+    int ccMajor, ccMinor;
+    CU_ASSERT(cuDeviceGetAttribute(&ccMajor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, localCuDevice));
+    CU_ASSERT(cuDeviceGetAttribute(&ccMinor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, localCuDevice));
+    localComputeCapability = ccMajor * 10 + ccMinor;
 
-    localSMIds = getSmIds();
     localHostname = getHostname();
 
-    preloadKernels(localDevice);
     MPIWrapper::getWorldRank();
 #if CUDA_VERSION >= 13040
     queryCliqueIds();
@@ -871,10 +892,16 @@ void NvLoom::initialize(int _localDevice, std::map<std::string, std::vector<int>
     checkSystemConsistency();
 };
 
+void NvLoom::setTmaChunkSize(int chunkSize) {
+    ASSERT(chunkSize >= 16 && chunkSize % 16 == 0 && chunkSize <= (int) MAX_SMEM_CAPACITY_SIZE);
+    tmaChunkSize = chunkSize;
+}
+
 void NvLoom::finalize() {
     int initialized;
     MPI_Initialized(&initialized);
     if (initialized) {
+        UnicastLogicalEndpointPool::destroyAll();
         MPI_Finalize();
     }
 };
@@ -882,16 +909,12 @@ void NvLoom::finalize() {
 MPIOutput OUTPUT;
 
 static int getMajorComputeCapability() {
-    int major;
-    CU_ASSERT(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, NvLoom::getLocalDevice()));
-    return major;
+    return NvLoom::getLocalComputeCapability() / 10;
 }
 
 // Returns compute capability as major * 10 + minor, e.g. 107 for 10.7
 static int getComputeCapability() {
-    int minor;
-    CU_ASSERT(cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, NvLoom::getLocalDevice()));
-    return getMajorComputeCapability() * 10 + minor;
+    return NvLoom::getLocalComputeCapability();
 }
 
 bool filterCopyType(CopyType copyType) {
@@ -925,7 +948,9 @@ bool filterCopyType(CopyType copyType) {
         case COPY_TYPE_CFT_MULTICAST_RED_SINGLE:
         case COPY_TYPE_CFT_MULTICAST_RED_ALL:
         case COPY_TYPE_CFT_MULTICAST_PULLRED:
-            return cftSupported() && (getMajorComputeCapability() >= 9);
+        case COPY_TYPE_CFT_LATENCY:
+            // The CFT kernels only have a body for compute capability 10.0 and newer
+            return cftSupported() && (getMajorComputeCapability() >= 10);
     }
     return false;
 }
@@ -971,6 +996,7 @@ std::string getCopyTypeName(CopyType copyType) {
     if (copyType == COPY_TYPE_CFT_WRITE_MULTICAST) return "cft_mc";
     if (copyType == COPY_TYPE_CFT_MULTICAST_RED_SINGLE || copyType == COPY_TYPE_CFT_MULTICAST_RED_ALL) return "cft_mc_red";
     if (copyType == COPY_TYPE_CFT_MULTICAST_PULLRED) return "cft_mc_pullred";
+    if (copyType == COPY_TYPE_CFT_LATENCY) return "cft_latency";
     throw std::runtime_error("Invalid copy type");
 }
 

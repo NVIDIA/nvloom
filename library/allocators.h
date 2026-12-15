@@ -46,6 +46,8 @@ struct MemoryChunk {
 class MemoryAllocation {
 public:
     void *ptr = nullptr;
+    // Size of the buffer a copy moves. It must be a multiple of 16 bytes: nvloom fills, verifies and
+    // copies memory in 16-byte units and never handles a trailing partial unit.
     size_t allocationSize = 0;
     int MPIrank;
     static inline int uniqueIdCounter = 0;
@@ -57,7 +59,7 @@ public:
         MPIrank = _MPIrank;
     };
 
-    ~MemoryAllocation() {};
+    virtual ~MemoryAllocation() {};
 
     // default filter is NOOP. It can be overloaded by classes inheriting it
     static bool filter() {
@@ -92,11 +94,6 @@ class DeviceMemoryAllocation : public MemoryAllocation {
 public:
     DeviceMemoryAllocation(size_t _allocationSize, int _MPIrank);
     ~DeviceMemoryAllocation();
-
-    // not used in benchmarks
-    static std::string getName() {
-        return "N/A";
-    }
 };
 
 class HostMemoryAllocation : public MemoryAllocation {
@@ -229,24 +226,20 @@ class UnicastLogicalEndpoint {
 
 // Hands out unicast logical endpoints, keyed by the rank owning the memory bound to them.
 // Constructing a pool object takes a reference to the endpoint of the given rank, creating
-// it if no one uses it yet; the endpoint is destroyed once the last reference is gone.
+// it the first time memory of that rank is needed. The pool keeps every endpoint until
+// destroyAll(), whatever the allocator strategy, and clearAllocationPools() leaves them alone.
 class UnicastLogicalEndpointPool {
     private:
-        static inline std::map<int, std::weak_ptr<UnicastLogicalEndpoint> > pool;
-        // references held by the pool itself, see setRetainEndpoints()
-        static inline std::map<int, std::shared_ptr<UnicastLogicalEndpoint> > retainedEndpoints;
-        static inline bool retainEndpoints = false;
+        static inline std::map<int, std::shared_ptr<UnicastLogicalEndpoint> > endpoints;
 
         std::shared_ptr<UnicastLogicalEndpoint> endpoint;
 
     public:
         UnicastLogicalEndpointPool(int MPIrank);
 
-        // Creating an endpoint takes a collective handshake, so under the reuse strategy the
-        // pool keeps the endpoints alive even while no allocation refers to them. Endpoints
-        // retained this way live until clear() is called.
-        static void setRetainEndpoints(bool _retainEndpoints);
-        static void clear();
+        // Collective. Drops the pool's references, which destroys every endpoint no
+        // allocation uses anymore. Called by NvLoom::finalize().
+        static void destroyAll();
 
 #if CUDA_VERSION >= 13030
         CUlogicalEndpointId getEndpointId() const {
@@ -369,8 +362,6 @@ public:
         endpointOffset = _endpointOffset;
     }
     ~MultinodeMemoryAllocationMulticastCFTRef() {};
-
-    static bool filter();
 
 #if CUDA_VERSION >= 13030
     CUlogicalEndpointId getEndpointId() override {

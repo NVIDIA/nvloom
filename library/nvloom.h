@@ -84,18 +84,24 @@ public:
     Copy(std::shared_ptr<MemoryAllocation> _dst, std::shared_ptr<MemoryAllocation> _src, CopyDirection _copyDirection, CopyType _copyType, int _iterations = DEFAULT_ITERATIONS);
 };
 
+constexpr bool isLatencyCopyType(CopyType copyType) {
+    return copyType == COPY_TYPE_LATENCY || copyType == COPY_TYPE_CFT_LATENCY;
+}
+
 // Latency is a special kind of copy operation
 // The destination MemoryAllocation is an empty allocation, only indicating which node is executing the benchmark
 // The source MemoryAllocation is the memory to which access is being benchmarked
 // We calculate the size of the calculation to fit all the iterations in
-template <typename T>
+// COPY_TYPE_CFT_LATENCY reads the source through its logical endpoint, so T has to be a CFT allocator
+template <typename T, CopyType latencyType = COPY_TYPE_LATENCY>
 class Latency : public Copy {
+    static_assert(isLatencyCopyType(latencyType));
 public:
     Latency(int _memoryLocation, int _executingMPIrank, unsigned long long _iterations = DEFAULT_LATENCY_ITERATIONS) :
         Copy(std::make_shared<MemoryAllocation>(_executingMPIrank),
              std::make_shared<T>((_iterations + WARMUP_LATENCY_ITERATIONS) * LATENCY_JUMP_SIZE, _memoryLocation),
              COPY_DIRECTION_READ,
-             COPY_TYPE_LATENCY,
+             latencyType,
              _iterations) {}
 };
 
@@ -185,6 +191,7 @@ private:
     static inline CUdevice localCuDevice;
     static inline CUcontext localCtx;
     static inline int localMultiprocessorCount;
+    static inline int localComputeCapability;
     static inline int localClockRate;
     static inline int localCpuNumaNode;
     static inline std::string localHostname;
@@ -210,16 +217,18 @@ public:
 
     static int getLocalDevice() { return localDevice; };
     static CUdevice getLocalCuDevice() { return localCuDevice; };
-    static CUcontext getLocalCtx() { return localCtx; };
     static int getLocalMultiprocessorCount() { return localMultiprocessorCount; };
-    // Number of thread blocks used by copy kernels. Defaults to min(SM count, 128),
-    // but can be overridden via setCopyKernelBlockCountOverride().
-    static int getCopyKernelBlockCount() { return copyKernelBlockCountOverride > 0 ? copyKernelBlockCountOverride : std::min(localMultiprocessorCount, 128); };
+    // Compute capability as major * 10 + minor, e.g. 107 for 10.7
+    static int getLocalComputeCapability() { return localComputeCapability; };
+    // Number of thread blocks used by copy kernels. Each kernel passes the block count it runs best with,
+    // which can be overridden via setCopyKernelBlockCountOverride().
+    static int getCopyKernelBlockCount(int defaultBlockCount) { return copyKernelBlockCountOverride > 0 ? copyKernelBlockCountOverride : defaultBlockCount; };
+    static int getCopyKernelBlockCount() { return getCopyKernelBlockCount(std::min(localMultiprocessorCount, 128)); };
     static int getTmaChunkSize() { return tmaChunkSize; };
     static FillPattern getFillPattern() { return fillPattern; };
     static int getLocalClockRate() { return localClockRate; };
     static int getLocalCpuNumaNode() { return localCpuNumaNode; };
-    static std::vector<int>& getLocalSMIds() { return localSMIds; };
+    static std::vector<int>& getLocalSMIds() { if (localSMIds.empty()) localSMIds = getSmIds(); return localSMIds; };
 
 #if CUDA_VERSION >= 13040
     static std::map<CUcliqueType, unsigned int>& getLocalCliqueIds() { return localCliqueIds; };
@@ -254,7 +263,8 @@ public:
     static void disableSpinKernels() { spinKernelsEnabled = false; }
     // Override the number of thread blocks launched by copy kernels. A value <= 0 restores the default.
     static void setCopyKernelBlockCountOverride(int count) { copyKernelBlockCountOverride = count; }
-    static void setTmaChunkSize(int chunkSize) { tmaChunkSize = chunkSize; };
+    // Size of the shared memory staging buffer of TMA and CFT copies: a multiple of 16B, at most MAX_SMEM_CAPACITY_SIZE
+    static void setTmaChunkSize(int chunkSize);
     static void setFillPattern(FillPattern _fillPattern) { fillPattern = _fillPattern; };
     static void finalize();
     static bool executingCopies();

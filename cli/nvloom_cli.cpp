@@ -26,7 +26,7 @@
 #include <memory>
 #include <random>
 
-#define NVLOOM_VERSION "2.2.0"
+#define NVLOOM_VERSION "2.3.0"
 #ifndef GIT_COMMIT
 #define GIT_COMMIT "unknown"
 #endif
@@ -134,8 +134,8 @@ int run_program(int argc, char **argv) {
         ("repeat,c", boost::program_options::value<int>(&repeat)->default_value(repeat), "Number of times to repeat each testcase")
         ("duration,d", boost::program_options::value<int>(&duration)->default_value(duration), "Duration of each testcase in seconds")
         ("enableProfiling", boost::program_options::bool_switch(&enableProfiling)->default_value(enableProfiling), "Enable profiling by disabling spinkernels. This may reduce accuracy of performance results.")
-        ("blockCount", boost::program_options::value<int>(&blockCount)->default_value(blockCount), "Override the number of thread blocks launched by copy kernels. By default the kernels use min(SM count, 128). Must be a positive value.")
-        ("tmaChunkSize", boost::program_options::value<std::string>(&tmaChunkSizeStr)->default_value(tmaChunkSizeStr), (std::string("Override the chunk size for TMA copies (maximum ") + std::to_string(MAX_SMEM_CAPACITY_SIZE / 1024) + "KB). If the value is not a multiple of 16B, its closest multiple of 16B will be used. You may pass in a plain integer (bytes), or append b/B for bytes and k/K for kibibytes.").c_str())
+        ("blockCount", boost::program_options::value<int>(&blockCount)->default_value(blockCount), "Override the number of thread blocks launched by copy kernels. By default each kernel uses the block count it performs best with, from min(SM count, 128) up to 4 blocks per SM. Must be a positive value.")
+        ("tmaChunkSize", boost::program_options::value<std::string>(&tmaChunkSizeStr)->default_value(tmaChunkSizeStr), (std::string("Override the size of the shared memory staging buffer TMA and CFT copies use on each SM (maximum ") + std::to_string(MAX_SMEM_CAPACITY_SIZE / 1024) + "KB). Unicast copies and CFT pullreds pipeline it as several chunks, other multicast copies move it as a single chunk. If the value is not a multiple of 16B, its closest multiple of 16B will be used. You may pass in a plain integer (bytes), or append b/B for bytes and k/K for kibibytes.").c_str())
         ("bandwidthUnit", boost::program_options::value<char>(&bandwidthUnit)->default_value(bandwidthUnit), "Unit of reported bandwidths. Acceptable values are K, M, G, T for KB/s, MB/s, GB/s and TB/s respectively. Letter case is ignored.")
         ("seed", boost::program_options::value<unsigned int>(&seed)->default_value(seed), "Seed for random number generator. The value must be unsigned. If not specified, the default value is randomly decided.")
         ("fillPattern", boost::program_options::value<std::string>(&fillPatternString)->default_value("pseudorandom"), "Pattern used to fill and verify benchmark buffers: pseudorandom (a distinct value per 4-byte word), ones (every word set to 0x1) or allocationId (every word set to the id of the allocation)")
@@ -185,10 +185,10 @@ int run_program(int argc, char **argv) {
         if (!vm["tmaChunkSize"].defaulted()) {
             size_t requestedTmaChunkSize = getBufferSizeInBytes(tmaChunkSizeStr);
             if (requestedTmaChunkSize < 16) {
-                throw std::runtime_error("TMA chunk size must be at least 16B.");
+                throw std::runtime_error("TMA staging buffer size must be at least 16B.");
             }
             if (requestedTmaChunkSize > MAX_SMEM_CAPACITY_SIZE) {
-                throw std::runtime_error("TMA chunk size must be at most " + std::to_string(MAX_SMEM_CAPACITY_SIZE / 1024) + "KB.");
+                throw std::runtime_error("TMA staging buffer size must be at most " + std::to_string(MAX_SMEM_CAPACITY_SIZE / 1024) + "KB.");
             }
             int tmaChunkSize = static_cast<int>(requestedTmaChunkSize);
             tmaChunkSize = (tmaChunkSize / 16) * 16;
@@ -219,9 +219,7 @@ int run_program(int argc, char **argv) {
         return 0;
     }
 
-    if (vm.count("jsonOutputFile")) {
-        OutputMatrix::setJsonOutputFile(jsonOutputFile);
-    }
+    OutputMatrix::setJsonOutputFile(jsonOutputFile);
 
     OUTPUT << "nvloom_cli " << NVLOOM_VERSION << std::endl;
     OUTPUT << "git commit: " << GIT_COMMIT << std::endl;
@@ -232,7 +230,7 @@ int run_program(int argc, char **argv) {
     OUTPUT << "Buffer size: " << bufferSizeInBytes << " bytes" << std::endl;
     OUTPUT << "Iteration count: " << iterations << std::endl;
     OUTPUT << "Seed: " << seed << std::endl;
-    OUTPUT << "TMA chunk size: " << NvLoom::getTmaChunkSize() << std::endl;
+    OUTPUT << "TMA staging buffer size: " << NvLoom::getTmaChunkSize() << " bytes" << std::endl;
     OUTPUT << "Fill pattern: " << fillPatternString << std::endl;
 
     auto [testcases, suites] = buildTestcases(allocatorStrategy);

@@ -58,6 +58,12 @@ Current suites:
 7. `gpu-to-rack` - for each GPU bandwidth is measured against a constant number of peer GPUs. Those GPUs are selected in a randomized manner. Median is reported. If one GPU has a slower connection to the fabric, it will show up on all its benchmarks, but it should have minimal impact on measurement of other GPUs. This is designed to replicate data from typical pairwise benchmarks, but in linear runtime.
 8. `rack-to-rack` - this suite focuses on benchmarking rack-to-rack communication, pushing as many simultaneous copies as possible
 9. `egm-gpu-to-rack` - implements all tests from `egm` suite in the more scalable `gpu-to-rack` fashion
+10. `pairwise-tma` - pairwise testing with copies executed by the TMA copy kernel
+11. `pairwise-cft` - pairwise testing with CFT reads and writes
+12. `multicast-tma` - multicast writes and `multimem.red` reductions executed by the TMA kernels
+13. `multicast-cft` - CFT multicast writes and reductions
+14. `latency` - latency of memory accesses to device and EGM memory of every other GPU, measured with all GPUs running at the same time
+15. `csv` - user-defined pattern read from a CSV file, see [CSV testcase](#csv-testcase). Waived unless `--csvInputFile` is given
 
 Build it with
 
@@ -79,7 +85,7 @@ You can get a list of current testcases with
 
 Running `nvloom_cli` without arguments will run all testcases available. We recommend against it, instead run appropriate testcases or suites targeting your needs. Nvloom contains a very broad variety of benchmarks, and running every single one might not be an optimal use of time.
 
-For a detailed description of all the CLI options, see [testcase reference](#testcase-reference).
+For a detailed description of all the CLI options, see [nvloom_cli options](#nvloom_cli-options). For a description of the testcases, see [testcase reference](#testcase-reference).
 
 ### Docker container
 
@@ -113,7 +119,7 @@ Both of those suites have variants of SM/CE, write/read, etc.
 
 # How to quickly test a MNNVL fabric
 
-To quickly test MNNVL functionality, running `bisect_write_sm` is recommended. Every single GPU will write to a remote GPU at the same time, running in roughly O(1) time. This test completes in around 3 seconds on a 72-GPU MNNVL domain, including application startup.
+To quickly test MNNVL functionality, running `bisect_device_to_device_write_sm` is recommended. Every single GPU will write to a remote GPU at the same time, running in roughly O(1) time. This test completes in around 3 seconds on a 72-GPU MNNVL domain, including application startup.
 
 ```
 nvloom_cli -t bisect_device_to_device_write_sm
@@ -178,6 +184,8 @@ Controlled with `-a` or `--allocatorStrategy` option.
 - `unique`: each measurement allocates and frees CUDA memory. This means every single measurement operates on freshly allocated CUDA memory.
 - `reuse`: allocations are greedily cached through a C++ wrapper class `AllocationPool`. Allocations in the pool are released at the end of a testcase. This guarantees that each testcase starts with a clean slate, and there's no interference between testcases. However, each testcase will be building the cache from scratch.
 - `cudapool`: device and EGM allocations are allocated through CUDA Stream-Ordered Memory Allocator. This strategy utilizes the inherent caching of CUDA memory through the Stream-Ordered Memory Allocator. Multicast allocations are allocated with the `unique` strategy.
+
+Whatever the strategy, the unicast logical endpoints that `cft` memory is bound to are created the first time a testcase needs them and kept until the program exits. Only the memory bound to them follows the strategy.
 
 ## --bufferSize
 
@@ -332,13 +340,19 @@ Controlled with `--histogram_bins` option.
 
 ### --seed
 
-The `--seed` option allows you to specify the seed value used to initialize the random number generator, which is used in a multitude of tests. There is no default seed value. If not specified, it is set to a random value. 
+The `--seed` option allows you to specify the seed value used to initialize the random number generator, which is used in a multitude of tests. There is no default seed value. If not specified, it is set to a random value.
 
 Controlled with the `--seed` option.
 
 # Testcase reference
 
 Each testcase is defined by a combination memcopy pattern, memcopy parameters, and source/destination memory types.
+
+The name of a testcase, as listed by `--listTestcases` and accepted by `--testcase`, is built from the same parts. Most names follow this scheme:
+
+`[<pattern>_]<source memory>_to_<destination memory>_[<unidir|bidir>_]<read|write>_<copy type>`
+
+For example `gpu_to_rack_egm_to_device_unidir_read_sm`. Memory is `device` or `egm`, copy type is `ce`, `sm`, `tma`, `cft` or `localized_ce`. Multicast testcases and latency testcases (`latency_device`, `latency_egm`) use shorter names.
 
 ## Memcopy parameters
 
@@ -406,7 +420,7 @@ This makes GPU-to-rack testing effective at identifying problematic GPUs while b
 
 Fully-random runs on all GPUs in the MPI domain. Each GPU executes exactly one copy with a randomly selected peer, which can be any GPU but itself. For write testcases the executing GPU is the source of the copy, for read testcases it is the destination. A GPU can serve as the peer for multiple copies, but never executes more than one copy at a time.
 
-The results of this pattern will vary depending on the GPU pairings. Naturally, some pairings on the MPI domain will be slower than others. 
+The results of this pattern will vary depending on the GPU pairings. Naturally, some pairings on the MPI domain will be slower than others.
 
 ![Example of fully random traffic pattern](docs/fully_random.png)
 
@@ -422,15 +436,15 @@ This effectively divides the GPUs into two equal sized groups of GPUs, with bidi
 
 ### Random-permutation
 
-Random-permutation runs on all GPUs in the MPI domain. The GPUs are randomly permuted and results will vary depending on the ordering. 
+Random-permutation runs on all GPUs in the MPI domain. The GPUs are randomly permuted and results will vary depending on the ordering.
 
 There are two variants of this pattern:
 
-The ring variant pairs the permuted GPUs in a cyclic manner. The `nth` GPU will be the destination of the `(n-1)th` GPU and the source of the `(n+1)th` GPU. 
+The ring variant pairs the permuted GPUs in a cyclic manner. The `nth` GPU will be the destination of the `(n-1)th` GPU and the source of the `(n+1)th` GPU.
 
 ![Example of random permutation ring pattern](docs/random_permutation_ring.png)
 
-The bisect variant applies the bisect pattern to random permutation. 
+The bisect variant applies the bisect pattern to random permutation.
 
 ![Example of random permutation bisect pattern](docs/random_permutation_bisect.png)
 
@@ -442,29 +456,35 @@ We iterate over all pairs of racks, generating a square matrix of results.
 
 It's essentially "pairwise" testing, but treating the entire rack as a single logical GPU.
 
-### One_to_all
+### Multi-rack random
 
-One-to-all testcases involve one GPU being memcopy source, and remaining GPUs reading from it.
+Multi-rack random runs on all GPUs in the MPI domain and needs GPUs in at least two racks. It only uses CFT reads and writes. Every GPU copies to a randomly selected GPU in a different rack, all at the same time, so every copy crosses the links between racks. Each GPU is the source of at most one copy and the destination of at most one copy. The pairs are picked so that every GPU takes part, unless one rack holds more than half of all GPUs: then the GPUs of that rack that can't be paired with a GPU in another rack sit out.
+
+Results are reported per pair of racks: element (X, Y) is the total bandwidth of all copies from GPUs in rack X to GPUs in rack Y. The pairs change from run to run, and so do the results.
+
+### All_from_one
+
+All-from-one testcases involve one GPU being memcopy source, and remaining GPUs reading from it.
 
 The "one" GPU doesn't execute any copies, it just handles memory reads from other GPUs.
 
 The remaining GPUs read from the same buffer on the "one" GPU.
 
-This testcase exists only in "read" variant, for similar testcase with "writes" see "one-from-all"
+This testcase exists only in "read" variant, for similar testcase with "writes" see "all-to-one"
 
-### One_from_all
+### All_to_one
 
-One-from-all testcases involve one GPU being memcopy destination, and remaining GPUs writing to it.
+All-to-one testcases involve one GPU being memcopy destination, and remaining GPUs writing to it.
 
 The "one" GPU doesn't execute any copies, it just handles memory writes from other GPUs.
 
-The remaining GPUs read write to exclusive per-GPU memory buffers on the "one" GPU. This is different compared to "one-to-all" - multiple GPUs writing to the same buffer is not well defined. We need each writing GPU to have a separate target buffer on the "one" GPU.
+The remaining GPUs write to exclusive per-GPU memory buffers on the "one" GPU. This is different compared to "all-from-one" - multiple GPUs writing to the same buffer is not well defined. We need each writing GPU to have a separate target buffer on the "one" GPU.
 
-This testcase exists only in "write" variant, for similar testcase with "reads" see "one-to-all"
+This testcase exists only in "write" variant, for similar testcase with "reads" see "all-from-one"
 
 ### Multicast_one_to_all
 
-Each measurement in multicast_one_to_all copies data from a regular "device" buffer on the source GPU to a multicast allocation that's allocated on all GPUs in the job. Writing to a multicast buffer will implicitly broadcast the data to all other devices.
+Each measurement in `multicast_one_to_all_mc` copies data from a regular "device" buffer on the source GPU to a multicast allocation that's allocated on all GPUs in the job. Writing to a multicast buffer will implicitly broadcast the data to all other devices.
 
 This is done with a custom kernel, as writes to multicast memory have to be with multicast instructions.
 
@@ -474,29 +494,37 @@ Bandwidth of the "continuous arrow" copy is reported, however it causes `NUM_GPU
 
 ### Multicast_all_to_all
 
-Multicast_all_to_all measures bandwidth of every single GPU broadcasting to every single GPU at the same time. In essence, it's `NUM_GPU` of `multicast_one_to_all` running simultaneously.
+`multicast_all_to_all_mc` measures bandwidth of every single GPU broadcasting to every single GPU at the same time. In essence, it's `NUM_GPU` of `multicast_one_to_all_mc` running simultaneously.
 
 Sum of all "continuous arrow" bandwidth is reported.
 
-### Multicast_one_to_all_red: multimem.red
+### Multicast_one_to_all_mc_red: multimem.red
 
-Each measurement in multicast_one_to_all_red performs an addition of data from a regular "device" buffer on the source GPU to a multicast allocation that's allocated on all GPUs in the job. Multimem.red PTX instruction is used for this reduction. For more information, see [Data Movement and Conversion Instructions: multimem.ld_reduce, multimem.st, multimem.red](https://docs.nvidia.com/cuda/parallel-thread-execution/#data-movement-and-conversion-instructions-multimem)
+Each measurement in `multicast_one_to_all_mc_red` performs an addition of data from a regular "device" buffer on the source GPU to a multicast allocation that's allocated on all GPUs in the job. Multimem.red PTX instruction is used for this reduction. For more information, see [Data Movement and Conversion Instructions: multimem.ld_reduce, multimem.st, multimem.red](https://docs.nvidia.com/cuda/parallel-thread-execution/#data-movement-and-conversion-instructions-multimem)
 
 ![Diagram of multicast multimem.red traffic pattern](docs/multicast_red.png)
 
-### Multicast_all_to_all_red: multimem.red
+### Multicast_all_to_all_mc_red: multimem.red
 
-Multicast_all_to_all measures bandwidth of every single GPU adding data (reducing) to every single GPU at the same time. In essence, it's `NUM_GPU` of `multicast_one_to_all_red` running simultaneously.
+`multicast_all_to_all_mc_red` measures bandwidth of every single GPU adding data (reducing) to every single GPU at the same time. In essence, it's `NUM_GPU` of `multicast_one_to_all_mc_red` running simultaneously.
 
-### Multicast_all_to_one_red: multimem.ld_reduce
+### Multicast_all_to_one_mc_ld_reduce: multimem.ld_reduce
 
-Each measurement in multicast_all_to_one_red performs a sum of data residing on all GPUs and saves the result to local memory. Multimem.ld_reduce PTX instruction is used for this reduction. For more information, see [Data Movement and Conversion Instructions: multimem.ld_reduce, multimem.st, multimem.red](https://docs.nvidia.com/cuda/parallel-thread-execution/#data-movement-and-conversion-instructions-multimem)
+Each measurement in `multicast_all_to_one_mc_ld_reduce` performs a sum of data residing on all GPUs and saves the result to local memory. Multimem.ld_reduce PTX instruction is used for this reduction. For more information, see [Data Movement and Conversion Instructions: multimem.ld_reduce, multimem.st, multimem.red](https://docs.nvidia.com/cuda/parallel-thread-execution/#data-movement-and-conversion-instructions-multimem)
 
 ![Diagram of multicast multimem.ld_reduce traffic pattern](docs/multicast_ld_reduce.png)
 
-### Multicast_all_to_all_ld_reduce: multimem.ld_reduce
+### Multicast_all_to_all_mc_ld_reduce: multimem.ld_reduce
 
-Multicast_all_to_all measures bandwidth of every single GPU reducing data from every single GPU at the same time. In essence, it's `NUM_GPU` of `Multicast_all_to_all_ld_reduce` running simultaneously.
+`multicast_all_to_all_mc_ld_reduce` measures bandwidth of every single GPU reducing data from every single GPU at the same time. In essence, it's `NUM_GPU` of `multicast_all_to_one_mc_ld_reduce` running simultaneously.
+
+### Latency
+
+Latency testcases measure how long a single memory read over Nvlink takes. The executing GPU chases pointers through a buffer on another GPU: every hop reads the offset of the next one, so the reads execute one at a time. The average time of a hop is reported, in nanoseconds.
+
+Every pair of GPUs is measured. In the output, rows are the executing GPUs and columns the GPUs whose memory is read. All GPUs measure at the same time, each against a different peer.
+
+`latency_device` and `latency_egm` read with regular loads. `latency_device_cft` reads with the CUDA Compute Fabric Transport programming model: every hop is a CFT read of 16 bytes into shared memory, which the SM waits for.
 
 # CSV testcase
 
@@ -539,9 +567,9 @@ measurement_id, bandwidth/latency, gpu_src_id, gpu_dst_id, iteration_count, mem_
 0, bandwidth, 0, 1, default, device, egm, write, ce, default, bidir_egm
 0, bandwidth, 1, 0, default, egm, device, read, ce, default, bidir_egm
 1, bandwidth, 0, 1, default, device, device, write, ce, 10000K, unidir_egm
-2, bandwidth, 1, 1, 32, device, device, write, ce, 256M, all_from_one
-2, bandwidth, 2, 1, 32, device, device, write, ce, 256M, all_from_one
-2, bandwidth, 3, 1, 32, device, device, write, ce, 256M, all_from_one
+2, bandwidth, 1, 1, 32, device, device, write, ce, 256M, all_to_one
+2, bandwidth, 2, 1, 32, device, device, write, ce, 256M, all_to_one
+2, bandwidth, 3, 1, 32, device, device, write, ce, 256M, all_to_one
 3, latency, 3, 1, default, device, ignored, ignored, ignored, ignored, latency
 4, bandwidth, 3, 1, default, device, device, write, ce, 1G, latency_under_load
 4, latency, 1, 3, 40000, device, ignored, ignored, ignored, ignored, latency_under_load
@@ -556,9 +584,8 @@ measurement_id, bandwidth/latency, gpu_src_id, gpu_dst_id, iteration_count, mem_
 1, bandwidth, 0, 1, default, device, device, write, cft, 10000K, cft_write
 2, bandwidth, 0, 1, default, device, device, read, localized_ce, 1G, localized
 3, bandwidth, 0, 0, default, device, multicast, write, cft_mc, default, cft_multicast_one_to_all
+4, latency, 1, 0, default, cft, ignored, ignored, ignored, ignored, cft_latency
 ```
-
-Both examples are kept as runnable files in `tests/input.csv` and `tests/input-13-4.csv`.
 
 ### Measurement ID
 
@@ -586,19 +613,19 @@ MPI rank of the process/GPU where source memory is allocated.
 
 ### Destination GPU/executing GPU
 
-For bandwidth, MPI rank of the process/GPU where source memory is allocated.
+For bandwidth, MPI rank of the process/GPU where destination memory is allocated.
 
 For latency, MPI rank of the GPU accessing the source memory.
 
 ### Iteration count
 
-How many iterations of bandwidth/latency benchmarks to execute. You can specify `default` to get the default iteration count used by nvloom_cli.
+How many iterations of bandwidth/latency benchmarks to execute. You can specify `default` to get the default iteration count used by nvloom_cli. Otherwise it must be an integer between 1 and 2147483647.
 
 ### Source memory type
 
 Type of memory for the source buffer. Can be either `device`, `egm`, `multicast`, `cft`, `cft_multicast` or `localized`.
 
-Latency tests operate on the source memory buffer, however, only `device` and `egm` are accepted.
+Latency tests operate on the source memory buffer, however, only `device`, `egm` and `cft` are accepted. With `cft`, the memory is read with CFT reads, as in `latency_device_cft`. Source and executing GPU have to be different.
 
 ### Destination memory type
 
@@ -632,11 +659,11 @@ For `sm`, the copy is executed by a custom memcpy kernel.
 
 For `mc` the copy is executed by a custom multicast memcpy kernel. In `mc` case, the source memory has to be either `device` or `egm`, and the destination memory has to be `multicast`. Moreover, the copy direction has to be `write`. Nvloom allocates multicast memory on every single process/GPU, so multicast copies will be writing to every single GPU visible to nvloom.
 
-For `localized_ce`, the copy is scheduled through `cuMemcpyAsync`, but both buffers are allocated as localized memory: the buffer is split between the locality domains of a GPU, and the copy is split into a per-locality-domain copy. This requires CUDA 13.4+, a 580+ driver, and a GPU exposing more than one locality domain.
+For `localized_ce`, the copy is scheduled through `cuMemcpyAsync`, but both buffers are allocated as localized memory: the buffer is split between the locality domains of a GPU, and the copy is split into a per-locality-domain copy.
 
-For `cft`, the copy is executed with the CUDA Compute Fabric Transport programming model. Direction selects the CFT flavor - `read` benchmarks a CFT read, `write` benchmarks a CFT write. Source and destination GPU have to be different. This requires CUDA 13.3+.
+For `cft`, the copy is executed with the CUDA Compute Fabric Transport programming model. Direction selects the CFT flavor - `read` benchmarks a CFT read, `write` benchmarks a CFT write. Source and destination GPU have to be different.
 
-For `cft_mc`, a CFT multicast write is benchmarked. As with `mc`, the destination memory has to be `multicast` and the direction has to be `write`. This requires CUDA 13.3+.
+For `cft_mc`, a CFT multicast write is benchmarked. As with `mc`, the destination memory has to be `multicast` and the direction has to be `write`.
 
 Multicast reductions (`mc_ld_reduce`, `mc_red_single`, `mc_red_all`, `tma_mc_red_single`, `tma_mc_red_all`, `cft_mc_red_single`, `cft_mc_red_all`, `cft_mc_pullred`) are not supported in the CSV testcase.
 
@@ -646,7 +673,9 @@ For latency tests, this parameter is ignored.
 
 Size of the buffer to copy, in bytes.
 
-You can also use `k`, `m` and `g` suffixes, meaning `1024`, `1024*1024` and `1024*1024*1024`. For example, `10k` will be evaluated to 10240 bytes.
+You can also use `k`, `m`, `g` and `t` suffixes, meaning `1024`, `1024*1024`, `1024*1024*1024` and `1024*1024*1024*1024`. For example, `10k` will be evaluated to 10240 bytes.
+
+For `ce` and `localized_ce` copies, the byte count must be divisible by 16. For every other operation type it must be divisible by 128, as with `--bufferSize`.
 
 For latency tests, this parameter is ignored.
 

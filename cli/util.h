@@ -24,6 +24,7 @@
 #include <iomanip>
 #include <string>
 #include <cctype>
+#include <cstdint>
 #include <stdexcept>
 #include <fstream>
 
@@ -185,14 +186,6 @@ public:
         }
     }
 
-    double get(int x, int y) {
-        ASSERT(x >= 0);
-        ASSERT(x < dimX);
-        ASSERT(y >= 0);
-        ASSERT(y < dimY);
-        return data[y * dimX + x];
-    }
-
     void setLabelsX(std::vector<std::string> _labelsX) {
         ASSERT(_labelsX.size() == dimX);
         labelsX = _labelsX;
@@ -233,14 +226,29 @@ static inline std::string toLower(std::string s) {
     return s;
 }
 
+// std::stoull accepts a leading sign (and wraps negatives) and ignores trailing characters, so check for plain digits first
+static inline bool isAllDigits(const std::string& str) {
+    return !str.empty() && std::all_of(str.begin(), str.end(), [](unsigned char c) {return std::isdigit(c);});
+}
+
 static inline size_t getSizeT(std::string str, std::string field) {
+    if (!isAllDigits(str)) {
+        throw std::runtime_error("Invalid " + field + ": " + str);
+    }
     try {
         return std::stoull(str);
-    } catch (const std::invalid_argument& e) {
-        throw std::runtime_error("Invalid " + field + ": " + str);
+    } catch (const std::out_of_range& e) {
+        throw std::runtime_error("Out of range " + field + ": " + str);
     }
 }
 
 size_t getBufferSizeInBytes(std::string bufferSizeStr);
+
+// Pairs up GPUs so that each GPU is the source of at most one pair and the destination of
+// at most one pair, with as many pairs as possible. peerCandidates[gpu] lists the GPUs that
+// gpu may be paired with as the source. Returns the destination of every GPU, or -1 for
+// GPUs left without one. GPUs pick in srcOrder and take their first free candidate whenever
+// they can, so shuffling srcOrder and the candidate lists makes the pairs random.
+std::vector<int> findMaximumMatching(const std::vector<std::vector<int>>& peerCandidates, const std::vector<int>& srcOrder);
 
 #endif  // UTIL_H_

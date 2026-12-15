@@ -41,7 +41,6 @@ enum AllocatorStrategy {
 };
 
 std::string getCopyCountName(CopyCount copyCount);
-CopyCount getCopyCount(std::string name);
 
 class Testcase {
 public:

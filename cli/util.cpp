@@ -22,8 +22,10 @@
 #include <iomanip>
 #include <cmath>
 #include <algorithm>
+#include <climits>
+#include <functional>
+#include <queue>
 #include <cuda.h>
-#include <nvml.h>
 
 #include "nvloom.h"
 #include "util.h"
@@ -287,22 +289,106 @@ void OutputMatrix::printJson(StatisticsStrings stats) {
 
 size_t getBufferSizeInBytes(std::string bufferSizeStr) {
     bufferSizeStr = toLower(bufferSizeStr);
+    if (bufferSizeStr.empty()) {
+        throw std::runtime_error("Buffer size must not be empty");
+    }
+
+    std::string digits = bufferSizeStr;
+    size_t multiplier = 1;
+    if (!std::isdigit(static_cast<unsigned char>(digits.back()))) {
+        switch (digits.back()) {
+            case 'k': multiplier = (size_t) 1024; break;
+            case 'm': multiplier = (size_t) 1024 * 1024; break;
+            case 'g': multiplier = (size_t) 1024 * 1024 * 1024; break;
+            case 't': multiplier = (size_t) 1024 * 1024 * 1024 * 1024; break;
+            default: throw std::runtime_error("Invalid buffer size: " + bufferSizeStr);
+        }
+        digits.pop_back();
+    }
+
+    if (!isAllDigits(digits)) {
+        throw std::runtime_error("Invalid buffer size: " + bufferSizeStr);
+    }
     size_t bufferSizeInBytes;
-    if (std::isdigit(bufferSizeStr.back())) {
-        bufferSizeInBytes = std::stoull(bufferSizeStr);
-    } else {
-        bufferSizeInBytes = std::stoull(bufferSizeStr.substr(0, bufferSizeStr.size() - 1));
-        if (bufferSizeStr.back() == 'k') {
-            bufferSizeInBytes *= (size_t) 1024;
-        } else if (bufferSizeStr.back() == 'm') {
-            bufferSizeInBytes *= (size_t) 1024 * 1024;
-        } else if (bufferSizeStr.back() == 'g') {
-            bufferSizeInBytes *= (size_t) 1024 * 1024 * 1024;
-        } else if (bufferSizeStr.back() == 't') {
-            bufferSizeInBytes *= (size_t) 1024 * 1024 * 1024 * 1024;
-        } else {
-            throw std::runtime_error("Invalid buffer size: " + bufferSizeStr);
+    try {
+        bufferSizeInBytes = std::stoull(digits);
+    } catch (const std::out_of_range& e) {
+        throw std::runtime_error("Buffer size is too large: " + bufferSizeStr);
+    }
+    if (bufferSizeInBytes > SIZE_MAX / multiplier) {
+        throw std::runtime_error("Buffer size is too large: " + bufferSizeStr);
+    }
+    return bufferSizeInBytes * multiplier;
+}
+
+// Hopcroft-Karp maximum bipartite matching. Every GPU shows up on both sides of the
+// graph: once as a source and once as a destination. peerCandidates[src] are the edges.
+//
+// The matching grows in phases, each made of two steps:
+// 1. BFS from all unpaired sources splits the sources into layers. A source paired with
+//    destination D is one layer below a source that has D as a candidate. The BFS reports
+//    whether any unpaired destination can be reached at all.
+// 2. DFS from every unpaired source walks down the layers until it reaches an unpaired
+//    destination. Every source on that path then hands its destination to the source
+//    one layer up and takes the next destination on the path. The starting source gets
+//    a destination and every other source keeps one, so the matching grows by one pair.
+// When BFS no longer reaches an unpaired destination, no path like that exists and the
+// matching is maximum.
+std::vector<int> findMaximumMatching(const std::vector<std::vector<int>>& peerCandidates, const std::vector<int>& srcOrder) {
+    int n = peerCandidates.size();
+    std::vector<int> srcToDst(n, -1);
+    std::vector<int> dstToSrc(n, -1);
+    std::vector<int> dist(n);  // BFS layer of every source
+
+    auto bfs = [&]() -> bool {
+        std::queue<int> queue;
+        for (int src = 0; src < n; src++) {
+            if (srcToDst[src] == -1) {
+                dist[src] = 0;  // Unpaired sources form the top layer
+                queue.push(src);
+            } else {
+                dist[src] = INT_MAX;  // Not reached yet
+            }
+        }
+
+        bool found = false;
+        while (!queue.empty()) {
+            int src = queue.front();
+            queue.pop();
+            for (int dst : peerCandidates[src]) {
+                int pairedSrc = dstToSrc[dst];
+                if (pairedSrc == -1) {
+                    found = true;  // An unpaired destination is reachable
+                } else if (dist[pairedSrc] == INT_MAX) {
+                    dist[pairedSrc] = dist[src] + 1;
+                    queue.push(pairedSrc);
+                }
+            }
+        }
+        return found;
+    };
+
+    std::function<bool(int)> dfs = [&](int src) -> bool {
+        for (int dst : peerCandidates[src]) {
+            int pairedSrc = dstToSrc[dst];
+            // Take dst if it is free, or if its current source, one layer down, can move on to another destination
+            if (pairedSrc == -1 || (dist[pairedSrc] == dist[src] + 1 && dfs(pairedSrc))) {
+                srcToDst[src] = dst;
+                dstToSrc[dst] = src;
+                return true;
+            }
+        }
+        dist[src] = INT_MAX;  // Dead end, don't visit it again in this phase
+        return false;
+    };
+
+    while (bfs()) {
+        for (int src : srcOrder) {
+            if (srcToDst[src] == -1) {
+                dfs(src);
+            }
         }
     }
-    return bufferSizeInBytes;
+
+    return srcToDst;
 }

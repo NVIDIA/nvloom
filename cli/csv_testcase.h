@@ -76,7 +76,7 @@ public:
     std::string comment;
     size_t iterationCount;
 
-    CopyDescription(AllocationDescription src, AllocationDescription dst, size_t iterationCount, CopyDirection direction, CopyType type, std::string comment) : src(src), dst(dst), direction(direction), type(type), iterationCount(iterationCount), comment(comment) {}
+    CopyDescription(AllocationDescription src, AllocationDescription dst, size_t iterationCount, CopyDirection direction, CopyType type, std::string comment) : src(src), dst(dst), direction(direction), type(type), comment(comment), iterationCount(iterationCount) {}
 };
 
 template <typename unicastAllocator, typename egmAllocator, typename multicastAllocator, typename cftAllocator, typename cftMulticastAllocator, typename localizedAllocator>
@@ -88,7 +88,7 @@ bool filterCopy(const CopyDescription& desc) {
         return false;
     }
     // Latency only uses the source memory type
-    if (desc.type == COPY_TYPE_LATENCY) {
+    if (isLatencyCopyType(desc.type)) {
         return true;
     }
     return filterAllocation<unicastAllocator, egmAllocator, multicastAllocator, cftAllocator, cftMulticastAllocator, localizedAllocator>(desc.dst);
@@ -96,7 +96,9 @@ bool filterCopy(const CopyDescription& desc) {
 
 template <typename unicastAllocator, typename egmAllocator, typename multicastAllocator, typename cftAllocator, typename cftMulticastAllocator, typename localizedAllocator>
 Copy getLatency(CopyDescription desc) {
-    if (desc.src.type == "device") {
+    if (desc.type == COPY_TYPE_CFT_LATENCY) {
+        return Latency<cftAllocator, COPY_TYPE_CFT_LATENCY>(desc.src.location, desc.dst.location, desc.iterationCount);
+    } else if (desc.src.type == "device") {
         return Latency<unicastAllocator>(desc.src.location, desc.dst.location, desc.iterationCount);
     } else if (desc.src.type == "egm") {
         return Latency<egmAllocator>(desc.src.location, desc.dst.location, desc.iterationCount);
@@ -107,7 +109,7 @@ Copy getLatency(CopyDescription desc) {
 
 template <typename unicastAllocator, typename egmAllocator, typename multicastAllocator, typename cftAllocator, typename cftMulticastAllocator, typename localizedAllocator>
 Copy getCopy(CopyDescription desc) {
-    if (desc.type == COPY_TYPE_LATENCY) {
+    if (isLatencyCopyType(desc.type)) {
         return getLatency<unicastAllocator, egmAllocator, multicastAllocator, cftAllocator, cftMulticastAllocator, localizedAllocator>(desc);
     } else {
         std::shared_ptr<MemoryAllocation> srcAlloc = getAllocation<unicastAllocator, egmAllocator, multicastAllocator, cftAllocator, cftMulticastAllocator, localizedAllocator>(desc.src);

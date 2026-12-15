@@ -42,6 +42,7 @@ void copyKernelCFTWrite(CUlogicalEndpointId dstEndpointId, size_t dstEndpointOff
 void copyKernelCFTWriteMulticast(CUlogicalEndpointId dstEndpointId, size_t dstEndpointOffset, CUdeviceptr srcBuffer, size_t size, CUstream stream, unsigned long long loopCount);
 void copyKernelCFTReduceMulticast(CUlogicalEndpointId dstEndpointId, size_t dstEndpointOffset, CUdeviceptr srcBuffer, size_t size, CUstream stream, unsigned long long loopCount);
 void copyKernelCFTPullredMulticast(CUdeviceptr dstBuffer, CUlogicalEndpointId srcEndpointId, size_t srcEndpointOffset, size_t size, CUstream stream, unsigned long long loopCount);
+void pointerChaseCFT(CUlogicalEndpointId srcEndpointId, size_t srcEndpointOffset, unsigned long long iterations, size_t previouslyExecutedIterations, int targetBlock, CUstream stream);
 
 #endif
 
@@ -53,10 +54,7 @@ CUresult spinKernelMultistage(volatile int *latch1, volatile int *latch2, CUstre
 unsigned long long checkBuffer(void *ptr, int value, size_t size, CUstream stream, CopyType copyType, int iterations);
 
 void memsetBuffer(void *ptr, int value, size_t size, CUstream stream, CopyType copyType, MemoryPurpose memoryPurpose);
-void memsetBufferMulticast(void *ptr, int value, size_t size, CUstream stream, CopyType copyType);
 void pointerChaseFill(void *ptr, size_t size, CUstream stream);
-
-void preloadKernels(int localDevice);
 
 std::string getNvccVersion();
 

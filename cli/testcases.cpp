@@ -43,17 +43,6 @@ std::string getCopyCountName(CopyCount copyCount) {
     throw std::runtime_error("Invalid copy count");
 }
 
-CopyCount getCopyCount(std::string name) {
-    if (name == "unidir") return COPY_COUNT_UNIDIR;
-    if (name == "bidir") return COPY_COUNT_BIDIR;
-    throw std::runtime_error("Invalid copy count");
-}
-
-int randomSkipNumber(int randomNumber, int numberToSkip) {
-    if (randomNumber >= numberToSkip) return randomNumber + 1;
-    else return randomNumber;
-}
-
 std::vector<int> randomPermutation(int size) {
     std::vector<int> ordering(size);
     std::iota(ordering.begin(), ordering.end(), 0);
@@ -685,7 +674,90 @@ public:
     }
 };
 
-template <typename allocator>
+// Every GPU copies to a random GPU in another rack, all at the same time, so every copy
+// crosses the links between racks. Each GPU is the source of at most one copy and the
+// destination of at most one copy. Every GPU takes part, unless one rack holds more than
+// half of all GPUs: then that rack has more GPUs than all other racks together, and the
+// ones left without a peer sit out.
+//
+// Output columns are source racks and rows are destination racks: element (X, Y) is the
+// total bandwidth of all copies from GPUs in rack X to GPUs in rack Y.
+template <typename dstAllocator, typename srcAllocator, CopyDirection copyDirection, CopyType copyType>
+class multi_rack_random : public TestcaseDstSrc<dstAllocator, srcAllocator, copyType> {
+public:
+    void run(size_t copySize) {
+        auto rackToProcessMap = NvLoom::getRackToProcessMap();
+        auto rackKeys = getKeys(rackToProcessMap);
+        int rackCount = rackKeys.size();
+        int worldSize = MPIWrapper::getWorldSize();
+
+        // rackOf[gpu] is the index of the GPU's rack in rackKeys
+        std::vector<int> rackOf(worldSize);
+        for (int rack = 0; rack < rackCount; rack++) {
+            for (int gpu : rackToProcessMap[rackKeys[rack]]) {
+                rackOf[gpu] = rack;
+            }
+        }
+
+        // peerCandidates[gpu] lists every GPU in another rack, in random order. Whenever it
+        // can, the matching gives a GPU its first candidate that is still free, so these
+        // shuffles are what makes the pairs random.
+        std::vector<std::vector<int>> peerCandidates(worldSize);
+        for (int gpu = 0; gpu < worldSize; gpu++) {
+            for (int peer = 0; peer < worldSize; peer++) {
+                if (rackOf[peer] != rackOf[gpu]) {
+                    peerCandidates[gpu].push_back(peer);
+                }
+            }
+            std::shuffle(peerCandidates[gpu].begin(), peerCandidates[gpu].end(), rng);
+        }
+
+        // GPUs also pick their peers in random order. Going rack by rack would leave the
+        // last racks with the peers that earlier racks did not take, skewing the traffic
+        // towards some rack pairs.
+        std::vector<int> peerOf = findMaximumMatching(peerCandidates, randomPermutation(worldSize));
+
+        std::vector<Copy> copies;
+        // (source rack, destination rack) of every copy
+        std::vector<std::pair<int, int>> copyRacks;
+        for (int gpu = 0; gpu < worldSize; gpu++) {
+            if (peerOf[gpu] == -1) continue;
+
+            std::shared_ptr<srcAllocator> src = std::make_shared<srcAllocator>(copySize, gpu);
+            std::shared_ptr<dstAllocator> dst = std::make_shared<dstAllocator>(copySize, peerOf[gpu]);
+            copies.push_back(Copy(dst, src, copyDirection, copyType, iterations));
+            copyRacks.push_back({rackOf[gpu], rackOf[peerOf[gpu]]});
+        }
+
+        OutputMatrix output(getName(), rackCount, rackCount);
+        output.setLabelsX(rackKeys);
+        output.setLabelsY(rackKeys);
+        auto results = NvLoom::doBenchmark(copies);
+
+        // Rack pairs without copies, including the diagonal, stay at 0 and print as N/A
+        std::vector<double> rackPairTotals(rackCount * rackCount, 0);
+        for (int i = 0; i < copies.size(); i++) {
+            auto [srcRack, dstRack] = copyRacks[i];
+            rackPairTotals[dstRack * rackCount + srcRack] += results[i];
+        }
+        for (int dstRack = 0; dstRack < rackCount; dstRack++) {
+            for (int srcRack = 0; srcRack < rackCount; srcRack++) {
+                output.set(srcRack, dstRack, rackPairTotals[dstRack * rackCount + srcRack]);
+            }
+        }
+    }
+
+    std::string getName() {
+        return "multi_rack_random_" + srcAllocator::getName() + "_to_" + dstAllocator::getName() +
+        "_" + getCopyDirectionName(copyDirection) + "_" + getCopyTypeName(copyType);
+    }
+
+    bool filter() {
+        return TestcaseDstSrc<dstAllocator, srcAllocator, copyType>::filter() && NvLoom::getRackToProcessMap().size() > 1;
+    }
+};
+
+template <typename allocator, CopyType copyType = COPY_TYPE_LATENCY>
 class latency : public Testcase {
 public:
     void run(size_t copySize) {
@@ -695,7 +767,7 @@ public:
             std::vector<Copy> latencies;
             for (int executingRank = 0; executingRank < MPIWrapper::getWorldSize(); executingRank++) {
                 int memoryLocation = (executingRank + shift) % MPIWrapper::getWorldSize();
-                latencies.push_back(Latency<allocator>(memoryLocation, executingRank, latencyIterations));
+                latencies.push_back(Latency<allocator, copyType>(memoryLocation, executingRank, latencyIterations));
             }
 
             auto results = NvLoom::doBenchmark(latencies);
@@ -708,11 +780,12 @@ public:
     }
 
     std::string getName() {
-        return "latency_" + allocator::getName();
+        // CFT allocators report their memory as "device", like the regular unicast ones
+        return "latency_" + allocator::getName() + (copyType == COPY_TYPE_CFT_LATENCY ? "_cft" : "");
     }
 
     bool filter() {
-        return allocator::filter();
+        return allocator::filter() && filterCopyType(copyType);
     }
 };
 
@@ -796,6 +869,8 @@ std::tuple<std::map<std::string, std::unique_ptr<Testcase> >, std::map<std::stri
     addTestcase(suites, "fabric-stress", testcases, std::make_unique<fully_random_pattern<unicastAllocator, unicastAllocator, COPY_DIRECTION_READ, COPY_TYPE_TMA> >());
     addTestcase(suites, "fabric-stress", testcases, std::make_unique<fully_random_pattern<localizedAllocator, localizedAllocator, COPY_DIRECTION_WRITE, COPY_TYPE_LOCALIZED_CE> >());
     addTestcase(suites, "fabric-stress", testcases, std::make_unique<fully_random_pattern<localizedAllocator, localizedAllocator, COPY_DIRECTION_READ, COPY_TYPE_LOCALIZED_CE> >());
+    addTestcase(suites, "fabric-stress", testcases, std::make_unique<multi_rack_random<cftAllocator, unicastAllocator, COPY_DIRECTION_WRITE, COPY_TYPE_CFT_WRITE> >());
+    addTestcase(suites, "fabric-stress", testcases, std::make_unique<multi_rack_random<unicastAllocator, cftAllocator, COPY_DIRECTION_READ, COPY_TYPE_CFT_READ> >());
 
     // all-to-one
     addTestcase(suites, "all-to-one", testcases, std::make_unique<all_to_one_pattern<unicastAllocator, unicastAllocator, COPY_TYPE_CE, COPY_DIRECTION_WRITE> >());
@@ -922,6 +997,7 @@ std::tuple<std::map<std::string, std::unique_ptr<Testcase> >, std::map<std::stri
     // latency
     addTestcase(suites, "latency", testcases, std::make_unique<latency<unicastAllocator> >());
     addTestcase(suites, "latency", testcases, std::make_unique<latency<egmAllocator> >());
+    addTestcase(suites, "latency", testcases, std::make_unique<latency<cftAllocator, COPY_TYPE_CFT_LATENCY> >());
 
     return {std::move(testcases), std::move(suites)};
 }
@@ -935,9 +1011,6 @@ std::tuple<std::map<std::string, std::unique_ptr<Testcase> >, std::map<std::stri
                                     MultinodeMemoryAllocationUnicastCFT,
                                     MultinodeMemoryAllocationMulticastCFT>();
     } else if (strategy == ALLOCATOR_STRATEGY_REUSE) {
-        // like the allocations themselves, the endpoints are reused until the pools are cleared
-        UnicastLogicalEndpointPool::setRetainEndpoints(true);
-
         return buildTestcasesLower< AllocationPool<MultinodeMemoryAllocationUnicast>,
                                     AllocationPool<MultinodeMemoryAllocationEGM>,
                                     MulticastPool<MultinodeMemoryAllocationMulticast, MultinodeMemoryAllocationMulticastRef>,
